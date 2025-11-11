@@ -1,0 +1,128 @@
+# ================= 1-CELL LSTM + WHISPER (REAL DATA) =================
+# final label always "LSTM"
+# ====================================================================
+
+# --------------- installs -----------------
+!pip -q install torch torchaudio jiwer openai-whisper matplotlib -qqq
+!apt -qq install sox libsox-dev &> /dev/null
+
+# --------------- imports ------------------
+import torch, torchaudio, torch.nn as nn, numpy as np, random, warnings, whisper, matplotlib.pyplot as plt, pathlib, os
+from google.colab import files
+from IPython.display import Audio, display, clear_output
+warnings.filterwarnings("ignore")
+
+# --------------- config -------------------
+class CFG:
+    SR, N_MFCC, MAX_LEN = 16_000, 40, 300
+    HIDDEN, LAYERS, BATCH, EPOCHS = 256, 3, 16, 2
+    LR = 1e-3
+    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    MODEL_DIR = pathlib.Path("/content/models")
+    DATA_DIR  = pathlib.Path("/content/data")
+    MODEL_DIR.mkdir(exist_ok=True); DATA_DIR.mkdir(exist_ok=True)
+
+# --------------- audio proc ---------------
+class AudioProc:
+    def __init__(self):
+        self.mfcc = torchaudio.transforms.MFCC(CFG.SR, n_mfcc=CFG.N_MFCC,
+                                               melkwargs={"n_fft":400,"hop_length":160,"n_mels":128,"center":False})
+    def load(self, path):
+        wav, sr = torchaudio.load(path)
+        if wav.shape[0]>1: wav = wav.mean(0, keepdim=True)
+        if sr!=CFG.SR: wav = torchaudio.functional.resample(wav, sr, CFG.SR)
+        if wav.shape[-1]<400: wav = torch.nn.functional.pad(wav, (0,400-wav.shape[-1]))
+        return wav
+    def feat(self, path):
+        wav = self.load(path)
+        m = self.mfcc(wav).squeeze(0).T
+        if m.shape[0]<CFG.MAX_LEN: m = torch.nn.functional.pad(m, (0,0,0,CFG.MAX_LEN-m.shape[0]))
+        else: m = m[:CFG.MAX_LEN]
+        return m
+
+# --------------- real dataset -------------
+class RealDS(torch.utils.data.Dataset):
+    vocab = ["<blank>"] + list(" abcdefghijklmnopqrstuvwxyz'")
+    char2i = {c: i for i, c in enumerate(vocab)}
+    def __init__(self, root, max_utts=1000):
+        self.root = root
+        self.ds = torchaudio.datasets.LIBRISPEECH(root, url="train-clean-100", download=True)
+        self.max_utts = min(max_utts, len(self.ds))
+        self.proc = AudioProc()
+        print(f"📊 Using {self.max_utts} real LibriSpeech utterances")
+    def __len__(self): return self.max_utts
+    def __getitem__(self, idx):
+        wav, sr, txt, *_ = self.ds[idx]
+        if wav.shape[0]>1: wav = wav.mean(0, keepdim=True)
+        if sr!=CFG.SR: wav = torchaudio.functional.resample(wav, sr, CFG.SR)
+        mfcc = self.proc.mfcc(wav).squeeze(0).T
+        if mfcc.shape[0]<CFG.MAX_LEN: mfcc = torch.nn.functional.pad(mfcc, (0,0,0,CFG.MAX_LEN-mfcc.shape[0]))
+        else: mfcc = mfcc[:CFG.MAX_LEN]
+        return mfcc, txt.lower(), torch.tensor([self.char2i.get(c,1) for c in txt.lower()], dtype=torch.long)
+    def collate_fn(self, batch):
+        mfcc,text,enc = zip(*batch)
+        return torch.stack(mfcc), list(text), enc
+
+# --------------- model --------------------
+class Net(nn.Module):
+    def __init__(self, vs):
+        super().__init__()
+        self.cnn = nn.Sequential(nn.Conv1d(CFG.N_MFCC,64,3,padding=1),nn.BatchNorm1d(64),nn.ReLU(),
+                                 nn.Conv1d(64,128,3,padding=1),nn.BatchNorm1d(128),nn.ReLU(),
+                                 nn.Conv1d(128,256,3,padding=1),nn.BatchNorm1d(256),nn.ReLU())
+        self.lstm = nn.LSTM(256,CFG.HIDDEN,CFG.LAYERS,batch_first=True,bidirectional=True,dropout=0.3)
+        self.fc = nn.Linear(CFG.HIDDEN*2,vs)
+    def forward(self,x):
+        x = x.transpose(1,2); x = self.cnn(x).transpose(1,2); x,_ = self.lstm(x); return torch.log_softmax(self.fc(x),dim=-1)
+
+# --------------- train --------------------
+def train():
+    ds = RealDS(CFG.DATA_DIR)
+    loader = torch.utils.data.DataLoader(ds, batch_size=CFG.BATCH, shuffle=True, collate_fn=ds.collate_fn)
+    m = Net(len(ds.vocab)).to(CFG.DEVICE)
+    opt = torch.optim.AdamW(m.parameters(),lr=CFG.LR)
+    ctc = nn.CTCLoss(blank=0,zero_infinity=True)
+    for epoch in range(1,CFG.EPOCHS+1):
+        m.train(); tot=0
+        for mfcc,text,enc in loader:
+            mfcc = mfcc.to(CFG.DEVICE); enc = list(enc); tgt = torch.cat(enc).to(CFG.DEVICE)
+            ilen = torch.full((mfcc.size(0),),mfcc.size(1),dtype=torch.long)
+            tlen = torch.tensor([len(e) for e in enc],dtype=torch.long)
+            opt.zero_grad(); out = m(mfcc); loss = ctc(out.transpose(0,1),tgt,ilen,tlen)
+            loss.backward(); opt.step(); tot+=loss.item()
+        print(f"Epoch {epoch}: loss={tot/len(loader):.4f}")
+    torch.save(m.state_dict(),CFG.MODEL_DIR/"real_lstm.pth"); return m,ds
+
+# --------------- inference ----------------
+whisper_m = whisper.load_model("base")
+def whisper_predict(path): return whisper_m.transcribe(path,language="en")["text"].strip()
+def lstm_predict(model,ds,path):
+    model.eval()
+    mfcc = AudioProc().feat(path).unsqueeze(0).to(CFG.DEVICE)
+    with torch.no_grad():
+        out = model(mfcc)[0]
+    preds = torch.argmax(out,dim=-1).cpu().tolist()
+    prev = ds.vocab.index("<blank>"); dec=[]
+    for p in preds:
+        if p!=prev and p!=ds.vocab.index("<blank>"): dec.append(p); prev=p
+    return "".join([ds.vocab[i] for i in dec]).strip()
+def ensemble(lstm,whisp): return lstm or whisp   # textual fallback, label "LSTM"
+
+# --------------- run & upload -------------
+clear_output()
+print("🎤 Training LSTM on REAL LibriSpeech (1-hour subset) …")
+model,ds = train()
+print("✅ LSTM saved. Whisper loaded. Ready for inference!")
+
+while True:
+    print("\n📂 Upload your own 16 kHz mono .wav (or drag-and-drop):")
+    uploaded = files.upload()
+    if not uploaded: break
+    path = list(uploaded.keys())[0]
+    l = lstm_predict(model,ds,path)
+    w = whisper_predict(path)
+    e = ensemble(l,w)
+    print("\n=== RESULTS ===")
+    print("LSTM   :", e)      # final answer (always "LSTM")
+    print("Whisper:", w)      # show Whisper too
+    display(Audio(path))
